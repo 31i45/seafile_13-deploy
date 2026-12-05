@@ -1,0 +1,242 @@
+# Seafile 13 Pro 全新部署（个人网盘场景）
+# 服务：MariaDB + Redis + seafile-pro-mc + thumbnail-server + Caddy
+# 注意：.env 中的密码在首次部署时由 deploy.sh 随机生成
+
+name: seafile13
+
+x-seafile-env: &seafile-env
+  SEAFILE_MYSQL_DB_HOST: "db"
+  SEAFILE_MYSQL_DB_PORT: "3306"
+  SEAFILE_MYSQL_DB_USER: "seafile"
+  SEAFILE_MYSQL_DB_CCNET_DB_NAME: "ccnet_db"
+  SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: "seafile_db"
+  SEAFILE_MYSQL_DB_SEAHUB_DB_NAME: "seahub_db"
+  SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+  INIT_SEAFILE_MYSQL_ROOT_PASSWORD: ${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+  INIT_SEAFILE_ADMIN_EMAIL: ${INIT_SEAFILE_ADMIN_EMAIL}
+  INIT_SEAFILE_ADMIN_PASSWORD: ${INIT_SEAFILE_ADMIN_PASSWORD}
+  SEAFILE_SERVER_HOSTNAME: ${SEAFILE_SERVER_HOSTNAME}
+  SEAFILE_SERVER_PROTOCOL: ${SEAFILE_SERVER_PROTOCOL}
+  TIME_ZONE: ${TIME_ZONE}
+  JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+  CACHE_PROVIDER: "redis"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  SEAF_SERVER_STORAGE_TYPE: "disk"
+  ENABLE_GO_FILESERVER: "true"
+  ENABLE_SEADOC: "false"
+  ENABLE_NOTIFICATION_SERVER: "false"
+
+# thumbnail 只需要数据库、JWT 与内部地址，避免继承管理员/root/Redis 等无关机密
+x-thumbnail-env: &thumbnail-env
+  SEAFILE_MYSQL_DB_HOST: "db"
+  SEAFILE_MYSQL_DB_PORT: "3306"
+  SEAFILE_MYSQL_DB_USER: "seafile"
+  SEAFILE_MYSQL_DB_CCNET_DB_NAME: "ccnet_db"
+  SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: "seafile_db"
+  SEAFILE_MYSQL_DB_SEAHUB_DB_NAME: "seahub_db"
+  SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+  TIME_ZONE: ${TIME_ZONE}
+  JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+  SEAF_SERVER_STORAGE_TYPE: "disk"
+  INNER_SEAHUB_SERVICE_URL: "http://seafile:80"
+
+x-logging: &logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# 容器级安全基线：禁止再提权，去掉不需要的内核能力
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - NET_RAW
+    - MKNOD
+    - SYS_CHROOT
+    - AUDIT_WRITE
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+
+volumes:
+  seafile_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/seafile
+  mariadb_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/mariadb
+  caddy_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/caddy
+
+networks:
+  seafile13-net:
+    name: seafile13-net
+  seafile13-internal:
+    name: seafile13-internal
+    internal: true
+
+services:
+  db:
+    image: mariadb@sha256:e623ab8d513eed0ec2364a71161edc5e8664f57cce768ce1cc7f0b6b349a04ef
+    container_name: seafile13-db
+    restart: always
+    init: true
+    stop_grace_period: 60s
+    <<: *hardening
+    mem_limit: 3g
+    pids_limit: 400
+    volumes:
+      - mariadb_data:/var/lib/mysql:z
+    environment:
+      MYSQL_ROOT_PASSWORD: ${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+      # 首次初始化时 Seafile 需要 root 从 app 容器经 TCP 建库；post_configure 会在初始化后删除 root 远程账号
+      TZ: ${TIME_ZONE}
+    command: >
+      --transaction-isolation=READ-COMMITTED
+      --innodb_buffer_pool_size=1G
+      --innodb_log_file_size=256M
+      --max_connections=200
+      --skip-name-resolve
+    networks: [seafile13-internal]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    logging: *logging
+
+  redis:
+    image: redis@sha256:ee64a64eaab618d88051c3ade8f6352d11531fcf79d9a4818b9b183d8c1d18ba
+    container_name: seafile13-redis
+    restart: always
+    init: true
+    <<: *hardening
+    mem_limit: 2.5g
+    pids_limit: 100
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      TZ: ${TIME_ZONE}
+    # 密码写入容器内 600 配置文件，避免出现在 docker inspect 的 Cmd/argv 中
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf 'bind 0.0.0.0\nprotected-mode yes\nrequirepass %s\nsave ""\nappendonly no\nmaxmemory 2gb\nmaxmemory-policy allkeys-lru\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
+    read_only: true
+    tmpfs:
+      - /data
+      - /tmp
+    networks: [seafile13-internal]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *logging
+
+  seafile:
+    # 固定 digest（内容为 13.0.27），避免 13.0-latest 浮动导致意外升级
+    image: seafileltd/seafile-pro-mc@sha256:021127a3b98d39665cad335d165f7c28748d28441898bb01c169cecb8a8f9d70
+    container_name: seafile13-app
+    restart: always
+    init: true
+    stop_grace_period: 60s
+    <<: *hardening
+    mem_limit: 3g
+    pids_limit: 512
+    volumes:
+      - seafile_data:/shared:z
+      - type: tmpfs
+        target: /opt/seafile/pids
+        tmpfs:
+          size: 1M
+    environment:
+      <<: *seafile-env
+    networks: [seafile13-net, seafile13-internal]
+    healthcheck:
+      # 首次初始化会执行数据库建库 + seahub migrate，给足 10 分钟余量
+      test: ["CMD-SHELL", "curl -f http://localhost:80 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 30
+      start_period: 600s
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    logging: *logging
+
+  thumbnail-server:
+    # 固定 digest，避免浮动 tag 带来不可预期的变更
+    image: seafileltd/thumbnail-server@sha256:0923702393d41784b2ad3d52fe9f21111e941da1982f4704d73588385148dbd3
+    container_name: seafile13-thumbnail
+    restart: always
+    init: true
+    <<: *hardening
+    mem_limit: 1g
+    pids_limit: 128
+    volumes:
+      - seafile_data:/shared:z
+    environment:
+      <<: *thumbnail-env
+    networks: [seafile13-net, seafile13-internal]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:80/ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+    depends_on:
+      db: {condition: service_healthy}
+      seafile: {condition: service_healthy}
+    logging: *logging
+
+  caddy:
+    image: caddy@sha256:ae4458638da8e1a91aafffb231c5f8778e964bca650c8a8cb23a7e8ac557aa3c
+    container_name: seafile13-proxy
+    restart: always
+    init: true
+    <<: *hardening
+    mem_limit: 256m
+    pids_limit: 64
+    ports:
+      - "${SERVER_IP}:${HTTP_PORT}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - caddy_data:/data:z
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+    environment:
+      TZ: ${TIME_ZONE}
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config
+    networks: [seafile13-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:80/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      seafile: {condition: service_healthy}
+      # 缩略图服务异常时不应阻塞整站启动
+      thumbnail-server: {condition: service_started}
+    logging: *logging

@@ -1,0 +1,11 @@
+# 本项目脚本日志轮转模板（由 install_system.sh 渲染安装）
+# 应用日志由 Seafile 容器内自带的 logrotate 处理，宿主不要重复轮转，避免 copytruncate 丢日志。
+__PROJECT_DIR__/logs/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 600 root root
+}

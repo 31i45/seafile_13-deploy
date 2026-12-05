@@ -1,0 +1,20 @@
+# 敏感与运行时文件
+config/.env
+data/
+backup/
+logs/
+.gc.lock
+.backup.lock
+.restore.lock
+.deploy.lock
+
+# 恢复演练保留目录
+config.bak.*
+data.bak.*
+
+# 本地规划/会话文件
+.trae/
+
+# 系统
+.DS_Store
+*.log

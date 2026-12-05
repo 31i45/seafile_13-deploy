@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+deploy.sh text eol=lf
+README.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+config/Caddyfile text eol=lf
+config/*.yml text eol=lf
+config/*.example text eol=lf
+config/logrotate.seafile13 text eol=lf

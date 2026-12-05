@@ -1,0 +1,73 @@
+# Seafile 13 反向代理（内网 HTTP）
+# /thumbnail/ping 改写为 /ping，其余 /thumbnail/* 原样转发；其他请求转发给 Seafile
+
+{
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 1h
+            idle 5m
+        }
+    }
+}
+
+:80 {
+    # 本地健康检查，不穿透到后端，避免后端重启时 proxy 被误判 unhealthy
+    handle /healthz {
+        respond "ok" 200
+    }
+
+    # 缩略图服务健康检查端点
+    handle /thumbnail/ping {
+        rewrite * /ping
+        reverse_proxy thumbnail-server:80
+    }
+
+    # 缩略图请求
+    handle /thumbnail/* {
+        reverse_proxy thumbnail-server:80 {
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+
+    # 其余请求（含 /seafhttp、/media）
+    handle {
+        reverse_proxy seafile:80 {
+            header_up X-Forwarded-For {remote_host}
+            transport http {
+                # 与镜像内 nginx 的 36000s 对齐，避免大文件/慢链路被截断
+                read_timeout 36000s
+                write_timeout 36000s
+                dial_timeout 10s
+            }
+        }
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        -Server
+    }
+
+    log {
+        level INFO
+        output file /data/log/access.log {
+            roll_size 10mb
+            roll_keep 3
+        }
+        # 避免 API Token、会话 Cookie 明文进入访问日志
+        format filter {
+            wrap json
+            fields {
+                request>headers>Authorization delete
+                request>headers>Cookie delete
+                request>headers>Referer delete
+                request>uri delete
+                resp_headers>Set-Cookie delete
+                resp_headers>Location delete
+            }
+        }
+    }
+}
